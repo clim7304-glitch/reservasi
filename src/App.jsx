@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Calendar, Clock, MapPin, Check, Trash2, HardDrive, Calculator, Search, Plus } from 'lucide-react';
+import { Calendar, Clock, MapPin, Check, Trash2, HardDrive, Calculator, Search, Plus, X } from 'lucide-react';
 
 const AREAS = {
   'VIP': 7,
@@ -12,7 +12,7 @@ const AREAS = {
 
 const STORAGE_KEY = 'sonia_cafe_reservations_final';
 
-// FIX: Konversi ke Waktu Lokal (Bukan UTC) agar pergantian hari akurat di zona waktu setempat
+// Helper: Mendapatkan tanggal hari ini dengan format YYYY-MM-DD
 const getToday = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -35,8 +35,9 @@ export default function App() {
   const [searchTerm, setSearchTerm] = useState('');
 
   // --- Form State ---
+  // REVISI: tableId (string) diubah menjadi tableIds (Array) untuk menampung banyak meja
   const initialForm = {
-    name: '', phone: '', date: getToday(), time: '18:00', pax: '', dpMethod: 'Transfer', dpAmount: '', tableId: null
+    name: '', phone: '', date: getToday(), time: '18:00', pax: '', dpMethod: 'Transfer', dpAmount: '', tableIds: []
   };
   const [formData, setFormData] = useState(initialForm);
   const [errorMsg, setErrorMsg] = useState('');
@@ -46,23 +47,37 @@ export default function App() {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(reservations));
   }, [reservations]);
 
+  // --- Helper Kompatibilitas Data Lama & Baru ---
+  // Mencegah error jika membaca data lama yang masih pakai string tableId
+  const getTableArray = (res) => {
+    if (res.tableIds && Array.isArray(res.tableIds)) return res.tableIds;
+    if (res.tableId) return [res.tableId]; // konversi data lama ke array
+    return [];
+  };
+
   // --- Logika Bisnis & Metrik ---
   const filteredReservations = useMemo(() => {
     return reservations
       .filter(r => (filterDate === 'ALL' || r.date === filterDate))
-      .filter(r => 
-        r.name.toLowerCase().includes(searchTerm.toLowerCase()) || 
-        r.phone.includes(searchTerm) ||
-        r.tableId.toLowerCase().includes(searchTerm.toLowerCase())
-      )
+      .filter(r => {
+        const tables = getTableArray(r);
+        const searchLower = searchTerm.toLowerCase();
+        return (
+          r.name.toLowerCase().includes(searchLower) || 
+          r.phone.includes(searchTerm) ||
+          tables.some(t => t.toLowerCase().includes(searchLower))
+        );
+      })
       .sort((a, b) => new Date(`${a.date}T${a.time}`) - new Date(`${b.date}T${b.time}`));
   }, [reservations, filterDate, searchTerm]);
 
   const dailyMetrics = useMemo(() => {
     const todayRes = reservations.filter(r => r.date === filterDate);
+    // REVISI METRIK: Menghitung total FISIK meja yang terpakai, bukan jumlah transaksi reservasinya
+    const totalTables = todayRes.reduce((sum, r) => sum + getTableArray(r).length, 0);
     const totalPax = todayRes.reduce((sum, r) => sum + (Number(r.pax) || 0), 0);
     const totalDP = todayRes.reduce((sum, r) => sum + (Number(r.dpAmount) || 0), 0);
-    return { count: todayRes.length, totalPax, totalDP };
+    return { tableCount: totalTables, totalPax, totalDP };
   }, [reservations, filterDate]);
 
   // --- Handlers ---
@@ -72,24 +87,41 @@ export default function App() {
     if (name === 'date') setErrorMsg(''); 
   };
 
+  // Logika toggle pilih/hapus meja
+  const toggleTable = (tableId) => {
+    setFormData(prev => {
+      const isSelected = prev.tableIds.includes(tableId);
+      if (isSelected) {
+        return { ...prev, tableIds: prev.tableIds.filter(id => id !== tableId) };
+      } else {
+        return { ...prev, tableIds: [...prev.tableIds, tableId] };
+      }
+    });
+    setErrorMsg('');
+  };
+
   const submitReservation = (e) => {
     e.preventDefault();
-    const { name, date, time, pax, dpAmount, tableId } = formData;
+    const { name, date, time, pax, dpAmount, tableIds } = formData;
     
-    if (!name || !date || !time || !pax || !tableId || !dpAmount) {
-      setErrorMsg('Data wajib belum lengkap (Pastikan Meja & DP terisi).');
+    if (!name || !date || !time || !pax || tableIds.length === 0 || !dpAmount) {
+      setErrorMsg('Data belum lengkap. Pastikan minimal 1 Meja & nominal DP terisi.');
       return;
     }
 
-    const isConflict = reservations.some(r => r.tableId === tableId && r.date === date);
-    if (isConflict) {
-      setErrorMsg(`Meja ${tableId} sudah terisi pada tanggal ${date}.`);
+    // Validasi bentrok untuk semua meja yang dipilih
+    const conflictTable = tableIds.find(tId => 
+      reservations.some(r => r.date === date && getTableArray(r).includes(tId))
+    );
+
+    if (conflictTable) {
+      setErrorMsg(`Gagal: Meja ${conflictTable} sudah dipesan orang lain pada tanggal tersebut.`);
       return;
     }
 
-    // FIX: Fallback untuk UUID generator di environment non-HTTPS (localhost murni tanpa SSL)
     const secureId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36);
 
+    // Menyimpan data dengan format array
     const newRes = { 
       ...formData, 
       id: secureId, 
@@ -97,6 +129,7 @@ export default function App() {
     };
     
     setReservations(prev => [...prev, newRes]);
+    // Reset form tapi pertahankan tanggal
     setFormData({ ...initialForm, date: formData.date }); 
     setErrorMsg('');
   };
@@ -112,15 +145,19 @@ export default function App() {
     const tables = [];
     for (let i = 1; i <= AREAS[activeArea]; i++) {
       const tableId = `${activeArea}-${i}`;
-      const isSelected = formData.tableId === tableId;
-      const isBooked = formData.date && reservations.some(r => r.tableId === tableId && r.date === formData.date);
+      const isSelected = formData.tableIds.includes(tableId);
+      
+      // Mengecek apakah meja ini ada di dalam array reservasi manapun pada tanggal yg sama
+      const isBooked = formData.date && reservations.some(r => 
+        r.date === formData.date && getTableArray(r).includes(tableId)
+      );
 
       tables.push(
         <button
           key={tableId} 
           type="button" 
           disabled={isBooked}
-          onClick={() => setFormData(prev => ({ ...prev, tableId }))}
+          onClick={() => toggleTable(tableId)}
           className={`
             h-10 text-sm font-medium rounded border transition-colors flex items-center justify-center relative
             ${isBooked 
@@ -148,8 +185,6 @@ export default function App() {
           <h1 className="text-xl font-bold tracking-tight text-zinc-900 leading-tight">Sonia Cafe</h1>
           <p className="text-xs text-zinc-500 font-medium tracking-wide">RESERVATION POS DASHBOARD</p>
         </div>
-        
-        {/* Indikator Online Mode Baru */}
         <div className="flex items-center gap-2.5 text-[10px] uppercase tracking-wider font-bold text-emerald-700 bg-emerald-50 px-3 py-1.5 rounded border border-emerald-200 shadow-sm">
           <span className="relative flex h-2 w-2">
             <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
@@ -201,10 +236,11 @@ export default function App() {
               </div>
             </div>
 
+            {/* MULTI-SELECT TABLE AREA */}
             <div className="border border-zinc-200 rounded-md bg-zinc-50/50 p-3">
               <div className="flex justify-between items-center mb-3">
                 <label className="block text-[11px] font-semibold text-zinc-500 uppercase tracking-wide flex items-center gap-1.5">
-                  <MapPin className="w-3.5 h-3.5" /> Alokasi Meja
+                  <MapPin className="w-3.5 h-3.5" /> Alokasi Meja (Bisa Pilih {'>'}1)
                 </label>
                 <span className="text-[10px] bg-zinc-200 text-zinc-700 px-2 py-0.5 rounded font-bold">
                   Tgl: {formData.date ? formData.date.split('-').reverse().join('/') : '?'}
@@ -228,10 +264,20 @@ export default function App() {
                 {renderTableGrid()}
               </div>
 
-              {formData.tableId && (
-                <div className="mt-4 text-[11px] text-zinc-600 bg-white border border-zinc-200 p-2.5 rounded flex justify-between items-center shadow-sm">
-                  <span>Meja Terpilih:</span>
-                  <span className="font-bold text-zinc-900 bg-zinc-100 px-2 py-0.5 rounded border border-zinc-200">{formData.tableId}</span>
+              {/* Tampilan Tag Meja Terpilih */}
+              {formData.tableIds.length > 0 && (
+                <div className="mt-4 pt-3 border-t border-zinc-200/60">
+                  <span className="block text-[10px] text-zinc-500 font-bold mb-2 uppercase">Meja Terpilih ({formData.tableIds.length}):</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {formData.tableIds.map(id => (
+                      <span key={id} className="font-bold text-[11px] text-zinc-900 bg-white shadow-sm px-2 py-1 rounded border border-zinc-300 flex items-center gap-1.5">
+                        {id}
+                        <button type="button" onClick={() => toggleTable(id)} className="text-zinc-400 hover:text-red-500 transition-colors">
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>
@@ -272,8 +318,8 @@ export default function App() {
           
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div className="bg-white border border-zinc-200 shadow-sm rounded-lg p-4">
-              <p className="text-[11px] font-semibold text-zinc-500 uppercase tracking-wide">Meja Terpesan</p>
-              <p className="text-2xl font-bold text-zinc-900 mt-1">{dailyMetrics.count} <span className="text-sm font-medium text-zinc-400">meja</span></p>
+              <p className="text-[11px] font-semibold text-zinc-500 uppercase tracking-wide">Fisik Meja Terpakai</p>
+              <p className="text-2xl font-bold text-zinc-900 mt-1">{dailyMetrics.tableCount} <span className="text-sm font-medium text-zinc-400">meja</span></p>
             </div>
             <div className="bg-white border border-zinc-200 shadow-sm rounded-lg p-4">
               <p className="text-[11px] font-semibold text-zinc-500 uppercase tracking-wide">Estimasi Tamu</p>
@@ -286,12 +332,11 @@ export default function App() {
           </div>
 
           <div className="bg-white border border-zinc-200 shadow-sm rounded-lg overflow-hidden flex flex-col flex-1 min-h-[500px]">
-            {/* Table Controls */}
             <div className="bg-zinc-50 border-b border-zinc-200 p-4 flex flex-col sm:flex-row justify-between gap-3">
               <div className="flex items-center gap-2">
                 <Calendar className="w-4 h-4 text-zinc-500" />
                 
-                {/* Komponen Filter Tanggal Kustom (Diperbarui) */}
+                {/* Filter Tanggal Kustom */}
                 <div className="flex items-center bg-white border border-zinc-300 rounded shadow-sm h-9 overflow-hidden focus-within:border-zinc-500 transition-colors">
                   <input 
                     type="date" 
@@ -308,13 +353,12 @@ export default function App() {
                         ? 'bg-zinc-800 text-white' 
                         : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200'
                     }`}
-                    title="Tampilkan semua tanggal"
                   >
                     SEMUA
                   </button>
                 </div>
-
               </div>
+              
               <div className="relative w-full sm:w-72">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-zinc-400" />
                 <input type="text" placeholder="Cari nama / kontak / meja..." value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)}
@@ -328,7 +372,7 @@ export default function App() {
                   <tr>
                     <th className="px-5 py-3.5">Jadwal</th>
                     <th className="px-5 py-3.5">Pelanggan</th>
-                    <th className="px-5 py-3.5">Meja</th>
+                    <th className="px-5 py-3.5">Alokasi Meja</th>
                     <th className="px-5 py-3.5">Pax</th>
                     <th className="px-5 py-3.5">Status DP</th>
                     <th className="px-5 py-3.5 text-right">Aksi</th>
@@ -357,9 +401,14 @@ export default function App() {
                           <p className="text-[11px] font-medium text-zinc-500">{res.phone}</p>
                         </td>
                         <td className="px-5 py-3">
-                          <span className="bg-zinc-100 text-zinc-800 border border-zinc-200 px-2.5 py-1 rounded text-xs font-bold shadow-sm">
-                            {res.tableId}
-                          </span>
+                          {/* Rendering array meja dengan flex-wrap agar rapi jika banyak */}
+                          <div className="flex flex-wrap gap-1 max-w-[150px]">
+                            {getTableArray(res).map(tId => (
+                              <span key={tId} className="bg-zinc-100 text-zinc-800 border border-zinc-200 px-2 py-0.5 rounded text-[10px] font-bold shadow-sm">
+                                {tId}
+                              </span>
+                            ))}
+                          </div>
                         </td>
                         <td className="px-5 py-3 font-medium text-zinc-700">{res.pax} org</td>
                         <td className="px-5 py-3">
